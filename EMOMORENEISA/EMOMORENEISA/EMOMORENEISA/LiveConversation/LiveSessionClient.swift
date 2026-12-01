@@ -71,6 +71,12 @@ nonisolated final class LiveSessionClient: NSObject, URLSessionWebSocketDelegate
         sendJSON(["clientLog": info])
     }
 
+    /// Per-turn latency (ms) for the relay's metrics table; never forwarded
+    /// to Google. Numbers and the audio route name only.
+    func sendLatency(turn: Int, ms: [String: Double], route: String) {
+        sendJSON(["clientLatency": ["turn": turn, "ms": ms.mapValues { ($0 * 10).rounded() / 10 }, "route": route]])
+    }
+
     private func sendJSON(_ obj: [String: Any]) {
         guard let task, let data = try? JSONSerialization.data(withJSONObject: obj),
               let text = String(data: data, encoding: .utf8) else { return }

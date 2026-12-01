@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import UIKit
+import QuartzCore
 
 /// What the user chose before dialing: a topic and/or a photo. Becomes the
 /// baseline of the call (sent to the server for the system instruction, and
@@ -51,6 +52,13 @@ final class LiveCallModel {
     private var audioChunksReceived = 0
     private var transcriptChunks = 0
     private var interruptionObserver: NSObjectProtocol?
+    // Latency (host-time seconds): a tutor turn starts with the first audio
+    // chunk after a turnComplete / interruption.
+    private var awaitingTutorTurn = true
+    private var latencyTurn = 0
+    private var turnBoundaryAt: Double = 0
+    private var voicedMsAtBoundary: Double = 0
+    private var openingSentAt: Double?
 
     init(config: LiveCallConfig) {
         self.config = config
@@ -143,7 +151,9 @@ final class LiveCallModel {
         audio.captureEnabled = false
         let c = LiveSessionClient()
         c.onEvent = { [weak self] event in
-            Task { @MainActor in self?.handle(event, from: c) }
+            // Stamp on arrival, before the main-actor hop.
+            let at = CACurrentMediaTime()
+            Task { @MainActor in self?.handle(event, from: c, at: at) }
         }
         client = c
         c.connect(wsURL: start.wsURL, sessionId: start.sessionId, ticket: start.ticket)
@@ -169,7 +179,7 @@ final class LiveCallModel {
         }
     }
 
-    private func handle(_ event: LiveEvent, from source: LiveSessionClient) {
+    private func handle(_ event: LiveEvent, from source: LiveSessionClient, at receivedAt: Double) {
         guard source === client, !isEnded else { return }
         switch event {
         case .setupComplete:
@@ -182,10 +192,15 @@ final class LiveCallModel {
                 openingSent = true
                 let jpeg = config.photo.flatMap { Self.jpeg($0) }
                 source.sendTurn(text: "(La llamada acaba de empezar. Saluda y abre la conversación.)", jpeg: jpeg)
+                openingSentAt = CACurrentMediaTime()
             }
         case .audio(let pcm):
             audioChunksReceived += 1
-            audio.enqueue(pcm16: pcm)
+            let playback = audio.enqueue(pcm16: pcm)
+            if awaitingTutorTurn {
+                awaitingTutorTurn = false
+                reportTurnLatency(receivedAt: receivedAt, playback: playback)
+            }
         case .inputTranscript(let t):
             transcriptChunks += 1
             append(t, role: .user)
@@ -195,8 +210,10 @@ final class LiveCallModel {
         case .interrupted:
             audio.flush()
             closeOpenLines(role: .tutor)
+            markTurnBoundary()
         case .turnComplete:
             closeOpenLines()
+            markTurnBoundary()
         case .balance(let b):
             WalletManager.shared.balanceTreats = b
         case .relayError(let err):
@@ -214,6 +231,42 @@ final class LiveCallModel {
                 reconnect()
             }
         }
+    }
+
+    // MARK: - Latency (per tutor turn; numbers only)
+
+    /// The next audio chunk starts a new tutor turn. Student speech is counted
+    /// from the start of the previous tutor turn (so a barge-in counts too).
+    private func markTurnBoundary() {
+        awaitingTutorTurn = true
+    }
+
+    /// First tutor audio of a turn: mic speech end → first byte here →
+    /// audible (after the output route's latency, e.g. Bluetooth).
+    private func reportTurnLatency(receivedAt: Double, playback: (audibleAt: Double, outputLatency: Double)?) {
+        latencyTurn += 1
+        let marks = audio.speechMarks
+        let audibleAt = playback?.audibleAt
+        var ms: [String: Double] = [:]
+        if let audibleAt {
+            ms["playout"] = (audibleAt - receivedAt) * 1000
+            ms["output_latency"] = (playback?.outputLatency ?? 0) * 1000
+        }
+        let spoke = marks.voicedMs - voicedMsAtBoundary >= 300 && marks.lastVoicedAt > turnBoundaryAt
+        if spoke {
+            ms["mic_end_to_first_byte"] = (receivedAt - marks.lastVoicedAt) * 1000
+            if let audibleAt { ms["perceived"] = (audibleAt - marks.lastVoicedAt) * 1000 }
+        } else if let sent = openingSentAt {
+            // The call opening: greeting request sent → tutor heard.
+            ms["opening_first_byte"] = (receivedAt - sent) * 1000
+            if let audibleAt { ms["opening_perceived"] = (audibleAt - sent) * 1000 }
+        }
+        openingSentAt = nil
+        voicedMsAtBoundary = marks.voicedMs
+        turnBoundaryAt = receivedAt
+        guard !ms.isEmpty else { return }
+        let route = AVAudioSession.sharedInstance().currentRoute.outputs.first?.portType.rawValue ?? "?"
+        client?.sendLatency(turn: latencyTurn, ms: ms, route: route)
     }
 
     // MARK: - Remote diagnostics (TestFlight has no console)

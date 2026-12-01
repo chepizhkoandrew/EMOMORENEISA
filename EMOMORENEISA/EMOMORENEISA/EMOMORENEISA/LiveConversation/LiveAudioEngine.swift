@@ -1,5 +1,6 @@
 import AVFoundation
 import os
+import QuartzCore
 
 /// Full-duplex audio for a Live Conversation call.
 ///
@@ -39,6 +40,17 @@ nonisolated final class LiveAudioEngine: @unchecked Sendable {
         var inputFormat = ""
     }
 
+    /// Latency bookkeeping (host-time seconds, same clock as CACurrentMediaTime).
+    struct SpeechMarks {
+        /// When the last loud 10 ms window of mic audio ended (0 = never).
+        var lastVoicedAt: Double = 0
+        /// Total voiced mic audio so far, ms (callers diff it per turn).
+        var voicedMs: Double = 0
+    }
+    /// RMS (0…1) above which a 10 ms window counts as speech. Matches the
+    /// relay's LATENCY_VAD_RMS default.
+    static let speechRMS: Float = 0.02
+
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private let playbackFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
@@ -53,6 +65,7 @@ nonisolated final class LiveAudioEngine: @unchecked Sendable {
         var pendingBuffers = 0
         var generation = 0
         var stats = Stats()
+        var marks = SpeechMarks()
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
     private var running = false
@@ -69,6 +82,7 @@ nonisolated final class LiveAudioEngine: @unchecked Sendable {
     }
 
     var stats: Stats { state.withLock { $0.stats } }
+    var speechMarks: SpeechMarks { state.withLock { $0.marks } }
     var engineRunning: Bool { engine.isRunning }
 
     func start() throws {
@@ -134,8 +148,8 @@ nonisolated final class LiveAudioEngine: @unchecked Sendable {
         monoInFormat = mono
         converter = AVAudioConverter(from: mono, to: captureFormat)
         let tapSize = AVAudioFrameCount(max(1024, inFormat.sampleRate / 10))
-        input.installTap(onBus: 0, bufferSize: tapSize, format: inFormat) { [weak self] buffer, _ in
-            self?.handleMic(buffer)
+        input.installTap(onBus: 0, bufferSize: tapSize, format: inFormat) { [weak self] buffer, when in
+            self?.handleMic(buffer, when: when)
         }
     }
 
@@ -161,7 +175,7 @@ nonisolated final class LiveAudioEngine: @unchecked Sendable {
 
     // MARK: - Capture
 
-    private func handleMic(_ buffer: AVAudioPCMBuffer) {
+    private func handleMic(_ buffer: AVAudioPCMBuffer, when: AVAudioTime) {
         let (muted, enabled) = state.withLock { s -> (Bool, Bool) in
             s.stats.micCallbacks += 1
             return (s.muted, s.captureEnabled)
@@ -209,17 +223,44 @@ nonisolated final class LiveAudioEngine: @unchecked Sendable {
         onMicLevel?(muted ? 0 : min(1, rms * 6))
 
         guard enabled, !muted else { return }
-        state.withLock { $0.stats.micChunks += 1 }
+
+        // Speech end for latency: the end of the last loud 10 ms window,
+        // dated from the buffer's capture time (host clock).
+        let win = 160
+        var lastLoudEnd = -1
+        var loudWindows = 0
+        var start = 0
+        while start < m {
+            let end = min(m, start + win)
+            var e: Float = 0
+            for i in start..<end { let v = Float(ch[0][i]) / 32768; e += v * v }
+            if sqrt(e / Float(end - start)) > Self.speechRMS { lastLoudEnd = end; loudWindows += 1 }
+            start = end
+        }
+        let captureStart = when.isHostTimeValid ? AVAudioTime.seconds(forHostTime: when.hostTime)
+            : CACurrentMediaTime() - Double(m) / captureFormat.sampleRate
+
+        state.withLock { s in
+            s.stats.micChunks += 1
+            if lastLoudEnd >= 0 {
+                s.marks.lastVoicedAt = captureStart + Double(lastLoudEnd) / captureFormat.sampleRate
+                s.marks.voicedMs += Double(loudWindows) * 10
+            }
+        }
         onMicChunk?(Data(bytes: ch[0], count: m * 2))
     }
 
     // MARK: - Playback
 
-    /// Queue a chunk of 24 kHz PCM16 mono from the model.
-    func enqueue(pcm16 data: Data) {
-        guard running else { return }
+    /// Queue a chunk of 24 kHz PCM16 mono from the model. When this chunk
+    /// starts playback from an empty queue, returns the estimated host time
+    /// it becomes audible (now + output route latency + I/O buffer) and the
+    /// route's output latency in seconds.
+    @discardableResult
+    func enqueue(pcm16 data: Data) -> (audibleAt: Double, outputLatency: Double)? {
+        guard running else { return nil }
         let frames = data.count / 2
-        guard frames > 0, let buf = AVAudioPCMBuffer(pcmFormat: playbackFormat, frameCapacity: AVAudioFrameCount(frames)) else { return }
+        guard frames > 0, let buf = AVAudioPCMBuffer(pcmFormat: playbackFormat, frameCapacity: AVAudioFrameCount(frames)) else { return nil }
         buf.frameLength = AVAudioFrameCount(frames)
         let dst = buf.floatChannelData![0]
         data.withUnsafeBytes { raw in
@@ -247,6 +288,9 @@ nonisolated final class LiveAudioEngine: @unchecked Sendable {
             if becameIdle { self.onPlaybackActiveChanged?(false) }
         }
         if !player.isPlaying { player.play() }
+        guard becameActive else { return nil }
+        let session = AVAudioSession.sharedInstance()
+        return (CACurrentMediaTime() + session.outputLatency + session.ioBufferDuration, session.outputLatency)
     }
 
     /// Drop all queued tutor audio immediately (user interrupted).
