@@ -187,6 +187,20 @@ export const config = {
     maxMinutes: num("LIVE_MAX_MINUTES", 30)
   },
 
+  // Voice latency metrics (latency.js → voice_latency table).
+  latency: {
+    enabled: bool("LATENCY_ENABLED", true),
+    // RMS (0…1 of full scale) above which a 10 ms window of mic audio counts
+    // as speech when finding where the student stopped talking.
+    vadRms: num("LATENCY_VAD_RMS", 0.02),
+    // A tutor turn counts as "answering speech" only if the student produced
+    // at least this much voiced audio since the previous tutor turn.
+    minSpeechMs: num("LATENCY_MIN_SPEECH_MS", 300),
+    // Phone⇄relay and relay⇄Vertex WebSocket ping interval during a call.
+    pingSeconds: num("LATENCY_PING_SECONDS", 10),
+    logFile: str("LATENCY_LOG_FILE", "")
+  },
+
   enforceWallet: bool("ENFORCE_WALLET", false),
 
   // Social layer: friend invites, song sharing, in-app notifications.

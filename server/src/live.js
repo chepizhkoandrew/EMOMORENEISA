@@ -29,6 +29,7 @@ import { JWT } from "google-auth-library";
 import { config } from "./config.js";
 import { debit, credit } from "./wallet.js";
 import { record } from "./meter.js";
+import { recordLatency, flushLatency, voicedSpan, sampleRateOf } from "./latency.js";
 
 const sessions = new Map(); // sessionId -> Session
 const GRACE_MS = 45_000;
@@ -213,7 +214,7 @@ export function liveConfigured() {
 
 // MARK: - Session
 
-class LiveSession {
+export class LiveSession {
   constructor({ id, userId, setup }) {
     this.id = id;
     this.userId = userId;
@@ -237,6 +238,9 @@ class LiveSession {
     // Diagnostics, logged once at the end of every call.
     this.stats = { inAudio: 0, inAudioBytes: 0, inTurns: 0, inDropped: 0, inBad: 0,
       outAudio: 0, outAudioBytes: 0, outInText: 0, outOutText: 0, outTurns: 0, outInterrupted: 0, outOther: [] };
+    // Latency (latency.js): monotonic ms (performance.now()), numbers only.
+    this.lat = { rows: [], turn: 0, turnOpen: false, boundaryAt: 0, lastVoicedAt: 0, voicedMs: 0, lastTextTurnAt: 0,
+      upRtt: null, clientRtt: null, upPingAt: 0, clientPingAt: 0, pingTimer: null };
   }
 
   // ---- client side ----
@@ -249,6 +253,13 @@ class LiveSession {
     clearTimeout(this.graceTimer);
     this.client = ws;
     ws.on("message", (data) => this.fromClient(data));
+    ws.on("pong", () => {
+      const L = this.lat;
+      if (this.client !== ws || !L.clientPingAt) return;
+      L.clientRtt = performance.now() - L.clientPingAt;
+      L.clientPingAt = 0;
+      this.latPush("relay", "client_rtt", L.clientRtt);
+    });
     ws.on("close", (code) => {
       if (this.client !== ws) return;
       this.client = null;
@@ -275,15 +286,18 @@ class LiveSession {
       console.log(`[live] client ${this.id.slice(0, 8)}: ${JSON.stringify(msg.clientLog).slice(0, 600)}`);
       return;
     }
+    if (msg.clientLatency) { this.latFromDevice(msg.clientLatency); return; }
     // Whitelist: the client may stream input and send turns, never `setup`.
     const allowed = {};
     if (msg.realtimeInput) {
       allowed.realtimeInput = msg.realtimeInput;
       this.stats.inAudio += 1;
       this.stats.inAudioBytes += (msg.realtimeInput.audio?.data?.length || 0) * 0.75;
+      this.latMicChunk(msg.realtimeInput.audio);
     } else if (msg.clientContent) {
       allowed.clientContent = msg.clientContent;
       this.stats.inTurns += 1;
+      this.lat.lastTextTurnAt = performance.now();
     } else { this.stats.inBad += 1; return; }
     const out = JSON.stringify(allowed);
     if (this.upstreamReady && this.upstream?.readyState === WebSocket.OPEN) {
@@ -324,6 +338,13 @@ class LiveSession {
       up.send(JSON.stringify({ setup }));
     });
     up.on("message", (data) => this.fromUpstream(up, data));
+    up.on("pong", () => {
+      const L = this.lat;
+      if (this.upstream !== up || !L.upPingAt) return;
+      L.upRtt = performance.now() - L.upPingAt;
+      L.upPingAt = 0;
+      this.latPush("relay", "upstream_rtt", L.upRtt);
+    });
     up.on("close", (code, reason) => {
       if (this.upstream !== up) return;
       this.upstream = null;
@@ -358,6 +379,7 @@ class LiveSession {
       this.reconnects = 0;
       const first = !this.everConnected;
       this.everConnected = true;
+      if (first) this.latStartPings();
       for (const m of this.pending.splice(0)) up.send(m);
       if (first && this.client) {
         this.toClient(text);
@@ -382,12 +404,15 @@ class LiveSession {
     const sc = msg.serverContent;
     if (sc) {
       for (const p of sc.modelTurn?.parts || []) {
-        if (p.inlineData?.data) { this.stats.outAudio += 1; this.stats.outAudioBytes += p.inlineData.data.length * 0.75; }
+        if (p.inlineData?.data) {
+          this.stats.outAudio += 1; this.stats.outAudioBytes += p.inlineData.data.length * 0.75;
+          if (!this.lat.turnOpen) { this.lat.turnOpen = true; this.latTutorTurnStart(); }
+        }
       }
       if (sc.inputTranscription?.text) this.stats.outInText += 1;
       if (sc.outputTranscription?.text) this.stats.outOutText += 1;
-      if (sc.turnComplete) this.stats.outTurns += 1;
-      if (sc.interrupted) this.stats.outInterrupted += 1;
+      if (sc.turnComplete) { this.stats.outTurns += 1; this.lat.turnOpen = false; }
+      if (sc.interrupted) { this.stats.outInterrupted += 1; this.lat.turnOpen = false; }
     } else if (!msg.usageMetadata && this.stats.outOther.length < 5) {
       this.stats.outOther.push(text.slice(0, 200));
     }
@@ -397,6 +422,88 @@ class LiveSession {
       this.responseTokens += u.responseTokenCount || 0;
     }
     this.toClient(text);
+  }
+
+  // ---- latency (per turn; numbers only) ----
+
+  latPush(source, metric, ms, extra = {}) {
+    if (this.lat.rows.length >= 4000) return;
+    this.lat.rows.push({ feature: "live_call", source, metric, ms, sessionId: this.id, userId: this.userId,
+      turn: extra.turn ?? this.lat.turn, meta: extra.meta || {} });
+  }
+
+  // Where did the student stop talking? Each ~100 ms mic chunk is scanned in
+  // 10 ms windows; the end of the last loud window, back-dated from the
+  // chunk's arrival, is the speech end as the relay sees it.
+  latMicChunk(audio) {
+    if (!audio?.data) return;
+    const now = performance.now();
+    let span;
+    try { span = voicedSpan(Buffer.from(audio.data, "base64"), sampleRateOf(audio.mimeType)); } catch (_) { return; }
+    if (span.lastEnd === null) return;
+    this.lat.lastVoicedAt = now - (span.durationMs - span.lastEnd);
+    this.lat.voicedMs += span.voicedMs;
+  }
+
+  // First model audio of a new tutor turn.
+  latTutorTurnStart() {
+    const L = this.lat;
+    const now = performance.now();
+    L.turn += 1;
+    const silenceMs = this.setup?.realtimeInputConfig?.automaticActivityDetection?.silenceDurationMs ?? 0;
+    if (L.voicedMs >= config.latency.minSpeechMs && L.lastVoicedAt > L.boundaryAt) {
+      // Answer to speech: speech end (relay clock) → first model audio here.
+      const gap = now - L.lastVoicedAt;
+      if (gap >= 0 && gap < 30_000) {
+        const meta = { stage: this.stage || null, silenceMs, upRtt: round(L.upRtt), clientRtt: round(L.clientRtt) };
+        this.latPush("relay", "speech_end_to_first_audio", gap, { meta });
+        // What is left after Gemini's deliberate end-of-turn silence wait and
+        // the relay⇄Vertex round trip ≈ the model's own time to first audio.
+        if (L.upRtt !== null) this.latPush("relay", "model_ttfa_est", gap - silenceMs - L.upRtt, { meta });
+      }
+    } else if (L.lastTextTurnAt > L.boundaryAt) {
+      // Answer to a text/photo turn (the call opening, a mid-call photo).
+      this.latPush("relay", "text_turn_to_first_audio", now - L.lastTextTurnAt, { meta: { opening: L.turn === 1 } });
+    }
+    L.boundaryAt = now;
+    L.voicedMs = 0;
+  }
+
+  latFromDevice(m) {
+    const allowed = new Set(["perceived", "mic_end_to_first_byte", "playout", "output_latency",
+      "opening_perceived", "opening_first_byte"]);
+    if (!m || typeof m !== "object") return;
+    const turn = Number.isInteger(m.turn) ? m.turn : null;
+    const meta = {};
+    if (typeof m.route === "string") meta.route = m.route.slice(0, 40);
+    for (const [k, v] of Object.entries(m.ms || {})) {
+      if (allowed.has(k) && Number.isFinite(v) && v >= -1000 && v < 60_000) {
+        this.latPush("device", k, v, { turn, meta });
+      }
+    }
+  }
+
+  latStartPings() {
+    if (this.lat.pingTimer || !config.latency.enabled) return;
+    this.lat.pingTimer = setInterval(() => {
+      const L = this.lat;
+      const now = performance.now();
+      if (this.client?.readyState === WebSocket.OPEN) { L.clientPingAt = now; try { this.client.ping(); } catch (_) {} }
+      if (this.upstreamReady && this.upstream?.readyState === WebSocket.OPEN) { L.upPingAt = now; try { this.upstream.ping(); } catch (_) {} }
+    }, Math.max(2, config.latency.pingSeconds) * 1000);
+    this.lat.pingTimer.unref?.();
+  }
+
+  latFlush() {
+    clearInterval(this.lat.pingTimer);
+    const rows = this.lat.rows;
+    this.lat.rows = [];
+    recordLatency(rows);
+    flushLatency();
+    const gaps = rows.filter((r) => r.metric === "speech_end_to_first_audio").map((r) => r.ms).sort((a, b) => a - b);
+    const dev = rows.filter((r) => r.metric === "perceived").map((r) => r.ms).sort((a, b) => a - b);
+    const med = (a) => (a.length ? Math.round(a[Math.floor((a.length - 1) / 2)]) : "-");
+    return `latency: relay ${gaps.length} turns p50 ${med(gaps)} ms, device ${dev.length} turns p50 ${med(dev)} ms`;
   }
 
   // ---- billing ----
@@ -461,12 +568,17 @@ class LiveSession {
       rawCostUsd: (this.billedSeconds / 60) * config.pricing.usdPerMinLive,
       treatsCharged: this.everConnected ? this.paidMinutes * costPerMinute() : 0
     }).catch(() => {});
+    const latLine = this.latFlush();
     const st = this.stats;
     console.log(`[live] session ${this.id.slice(0, 8)} ended (${reason}) ${this.billedSeconds}s, ${this.paidMinutes} min paid | ` +
       `phone→: ${st.inAudio} audio msgs (${Math.round(st.inAudioBytes / 1024)} KB), ${st.inTurns} turns, ${st.inDropped} dropped, ${st.inBad} bad | ` +
       `vertex→: ${st.outAudio} audio parts (${Math.round(st.outAudioBytes / 1024)} KB), ${st.outInText} heard-text, ${st.outOutText} said-text, ` +
-      `${st.outTurns} turns, ${st.outInterrupted} interrupts` + (st.outOther.length ? ` | other: ${st.outOther.join(" || ")}` : ""));
+      `${st.outTurns} turns, ${st.outInterrupted} interrupts | ${latLine}` + (st.outOther.length ? ` | other: ${st.outOther.join(" || ")}` : ""));
   }
+}
+
+function round(v) {
+  return v === null || v === undefined ? null : Math.round(v);
 }
 
 function costPerMinute() {
