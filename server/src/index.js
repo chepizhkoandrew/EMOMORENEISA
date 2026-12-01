@@ -18,6 +18,7 @@ import {
 } from "./social.js";
 import { shareSong, listSharedSongs, downloadSharedSong } from "./shares.js";
 import { liveStart, attachLiveRelay } from "./live.js";
+import { recordLatency, timeRequest, flushLatency } from "./latency.js";
 import {
   requireAdmin, createAnnouncement, announceAnnouncement,
   retireAnnouncement, bulkAckAnnouncement, fanOutPackPurchase
@@ -110,7 +111,7 @@ app.get("/v1/packs", requireUser, (req, res) => {
 // The call itself runs over the /v1/live/ws WebSocket relay (see live.js).
 app.post("/v1/live/start", requireUser, liveStart);
 
-app.post("/v1/chat", requireUser, async (req, res) => {
+app.post("/v1/chat", timeRequest("chat"), requireUser, async (req, res) => {
   if (!config.openaiKey) return res.status(503).json({ error: "chat_not_configured" });
 
   const { systemPrompt, history, userText, imageData, maxTokens } = req.body || {};
@@ -128,7 +129,11 @@ app.post("/v1/chat", requireUser, async (req, res) => {
   }
 
   try {
+    const tLlm = performance.now();
     const result = await openaiChat({ systemPrompt, history, userText, imageData, maxTokens, model });
+    // Non-streaming call: total time only (no time-to-first-token).
+    recordLatency([{ feature: "chat", metric: "llm_total", ms: performance.now() - tLlm, userId: req.user.id,
+      meta: { model, kind, outTokens: result.usage.outputTokens } }]);
     const rawCost = chatCostUsd(result.usage.inputTokens, result.usage.outputTokens);
     await record({
       userId: req.user.id,
@@ -146,7 +151,7 @@ app.post("/v1/chat", requireUser, async (req, res) => {
   }
 });
 
-app.post("/v1/roleplay-chat", requireUser, async (req, res) => {
+app.post("/v1/roleplay-chat", timeRequest("roleplay"), requireUser, async (req, res) => {
   if (!config.openaiKey) return res.status(503).json({ error: "chat_not_configured" });
 
   const { systemPrompt, history, userText, maxTokens, isRetry } = req.body || {};
@@ -165,7 +170,10 @@ app.post("/v1/roleplay-chat", requireUser, async (req, res) => {
   }
 
   try {
+    const tLlm = performance.now();
     const result = await openaiChat({ systemPrompt, history, userText, maxTokens, model });
+    recordLatency([{ feature: "roleplay", metric: "llm_total", ms: performance.now() - tLlm, userId: req.user.id,
+      meta: { model, outTokens: result.usage.outputTokens } }]);
     const rawCost = chatCostUsd(result.usage.inputTokens, result.usage.outputTokens);
     await record({
       userId: req.user.id,
@@ -183,7 +191,7 @@ app.post("/v1/roleplay-chat", requireUser, async (req, res) => {
   }
 });
 
-app.post("/v1/tts", requireUser, async (req, res) => {
+app.post("/v1/tts", timeRequest("tts"), requireUser, async (req, res) => {
   const { text } = req.body || {};
   if (!text || typeof text !== "string") return res.status(400).json({ error: "missing_text" });
   const format = req.body?.format === "aac" ? "aac" : "pcm";
@@ -222,7 +230,10 @@ app.post("/v1/tts", requireUser, async (req, res) => {
     }
   }
 
+  const tTts = performance.now();
   const audio = await getVoice(text, { format, context, voiceOverride, allowOpenAIFallback });
+  recordLatency([{ feature: "tts", metric: "tts_total", ms: performance.now() - tTts, userId: req.user.id,
+    meta: { provider: audio?.provider || "failed", cached: Boolean(audio?.cached), format, chars: text.length } }]);
   if (!audio) {
     if (pre.enforced) await credit(req.user.id, cost, "refund", "voice_message_failed", {});
     if (!allowOpenAIFallback) {
@@ -251,7 +262,7 @@ app.post("/v1/tts", requireUser, async (req, res) => {
 // accurate at Spanish word endings) so the mic no longer depends on the flaky
 // preview Gemini path. Not separately debited — the turn it belongs to (chat /
 // voice / verb-check) is what carries the cost.
-app.post("/v1/transcribe", requireUser, async (req, res) => {
+app.post("/v1/transcribe", timeRequest("stt"), requireUser, async (req, res) => {
   if (!config.openaiKey) return res.status(503).json({ error: "stt_not_configured" });
   const { audioBase64, mime, language, prompt } = req.body || {};
   if (!audioBase64 || typeof audioBase64 !== "string") {
@@ -270,12 +281,15 @@ app.post("/v1/transcribe", requireUser, async (req, res) => {
   const ext = mimeType.includes("wav") ? "wav" : mimeType.includes("mpeg") ? "mp3" : "m4a";
 
   try {
+    const tStt = performance.now();
     const { text, error } = await openaiTranscribe(buf, {
       filename: `audio.${ext}`,
       mimeType,
       language: typeof language === "string" && language ? language : undefined,
       prompt: typeof prompt === "string" && prompt ? prompt : undefined
     });
+    recordLatency([{ feature: "stt", metric: "stt_model", ms: performance.now() - tStt, userId: req.user.id,
+      meta: { bytes: buf.length, ok: !error } }]);
     if (error) return res.status(502).json({ error: "stt_failed", detail: error });
     res.json({ text });
   } catch (e) {
@@ -1149,3 +1163,9 @@ const server = app.listen(config.port, () => {
   console.log(`professor-madrid-api listening on :${config.port}`);
 });
 attachLiveRelay(server);
+
+// Railway sends SIGTERM on redeploy: write any buffered latency rows first.
+process.once("SIGTERM", () => {
+  flushLatency().finally(() => process.exit(0));
+  setTimeout(() => process.exit(0), 3000).unref();
+});
